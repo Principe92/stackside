@@ -79,7 +79,8 @@ The browser side needs no setup.
 | `/stackside` | Open the Stackside pane |
 | `/debug-web localhost:4200` | Open a URL in the debug browser (defaults to `http://localhost:4200`) |
 | `/debug-api C:\src\MyApp` | Build and launch a .NET project under the debugger (a `.csproj`, its folder, or a solution folder with one web project) |
-| `/debug-stop` | End the .NET debug session |
+| `/debug-stop` | Stop debugging: end the .NET session and switch the page's breakpoints off (the browser stays open) |
+| `/debug-stop close` | The same, and close the debug browser |
 
 ### The pane
 
@@ -108,10 +109,10 @@ sign-in survives restarts.
 
 | Area | Tools |
 |---|---|
-| Browser | `web_open`, `web_nav`, `web_snapshot`, `web_screenshot`, `web_click`, `web_type`, `web_key`, `web_scroll`, `web_eval`, `web_console`, `web_network`, `web_response`, `web_show` |
+| Browser | `web_open`, `web_nav`, `web_snapshot`, `web_screenshot`, `web_click`, `web_type`, `web_key`, `web_scroll`, `web_eval`, `web_console`, `web_network`, `web_response`, `web_show`, `web_close` |
 | TypeScript | `js_breakpoint`, `js_breakpoints`, `js_remove_breakpoint`, `js_exceptions`, `js_step`, `js_state` |
 | .NET | `dotnet_setup`, `dotnet_launch`, `dotnet_attach`, `dotnet_stop`, `dotnet_breakpoint`, `dotnet_breakpoints`, `dotnet_remove_breakpoint`, `dotnet_exceptions`, `dotnet_step`, `dotnet_state`, `dotnet_variables`, `dotnet_eval`, `dotnet_output` |
-| Both | `status` |
+| Both | `status`, `debug_stop` |
 
 They also work without the pane, for example in a terminal session.
 

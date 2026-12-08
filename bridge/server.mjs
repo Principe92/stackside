@@ -40,6 +40,7 @@ const tools = {
   web_console: { d: 'Recent console messages and uncaught exceptions from the page.', s: S({ since: num('only after this epoch ms'), clear: bool('clear after reading'), limit: num('max rows') }), f: (a) => web.consoleLog(a) },
   web_network: { d: 'Recent page requests (XHR/fetch/documents, plus anything failed or >= 400): method, url, status, ms. Use `filter` (substring) e.g. "/api/".', s: S({ filter: str('URL substring'), onlyErrors: bool('only failed or >= 400'), limit: num('max rows') }), f: (a) => web.networkLog(a) },
   web_response: { d: 'Body of a response from web_network, by its id.', s: S({ id: str('request id from web_network') }, ['id']), f: (a) => web.responseBody(a.id) },
+  web_close: { d: 'Close the debug browser: every window of the dedicated Chrome Stackside started (its own profile; the user\'s own Chrome is not touched). Breakpoints are kept; web_open starts it again with the same sign-ins.', s: S({}), f: () => web.close() },
   web_show: { d: 'Show the debug browser as a normal Chrome window on screen ("continue in Chrome"): same tab, same sign-in, breakpoints still active. visible=false puts it back off-screen so it is only seen in the Claude pane.', s: S({ visible: bool('true = on screen, false = back to the pane only') }, ['visible']), f: (a) => web.show(a.visible) },
   // ----- browser JS debugging -----
   js_breakpoint: { d: 'Set a breakpoint in the Angular app\'s TypeScript, e.g. file "src/app/orders/order-list.component.ts", line 42 (1-based). Mapped through source maps; binds when the chunk loads.', s: S({ file: str('source path or unique suffix'), line: num('1-based line'), condition: str('optional JS condition') }, ['file', 'line']), f: (a) => web.setBreakpoint(a) },
@@ -64,6 +65,12 @@ const tools = {
   dotnet_eval: { d: 'Evaluate a C# expression in a paused frame (default the selected frame).', s: S({ expression: str('C# expression'), frame: num('frame index') }, ['expression']), f: (a) => net.evaluate(a.expression, a.frame) },
   dotnet_output: { d: 'Recent console output of the debugged .NET process (stdout/stderr/logs).', s: S({ since: num('only after this epoch ms'), filter: str('substring'), limit: num('max lines') }), f: (a) => net.outputLog(a) },
   // ----- both -----
+  debug_stop: { d: 'Stop debugging on both sides: end the .NET debug session (stops a launched API, detaches from an attached one) and, in the browser, resume a paused page and switch breakpoints and exception pauses off (the breakpoints are kept; setting one turns them back on). The browser stays open unless closeBrowser is true.', s: S({ closeBrowser: bool('also close the debug browser') }), f: async (a) => {
+    const dotnet = await net.stop();
+    const browser = await web.stopDebugging();
+    const closed = a.closeBrowser ? await web.close() : undefined;
+    return { dotnet, web: browser, ...(closed ? { browserClosed: closed } : {}) };
+  } },
   status: { d: 'Overview of both sessions: browser (url, visible, paused) and .NET (state, paused location), plus recent pause events.', s: S({ since: num('events after this seq') }), f: (a) => ({ web: web.status(), dotnet: net.status(), events: events.filter((e) => e.seq > (a.since || 0)), seq: eventSeq }) },
   pane_frame: { d: 'Internal (used by the Stackside pane): a small JPEG of the page as base64.', s: S({ maxChars: num('max base64 chars'), width: num('target width px') }), f: async (a) => (web.running ? web.frame(a) : null) },
 };
@@ -77,7 +84,7 @@ rl.on('line', async (line) => {
   const { id, method, params } = msg;
   try {
     if (method === 'initialize') {
-      return send({ jsonrpc: '2.0', id, result: { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'stackside', version: '0.2.0' }, instructions: 'Debug the user\'s web frontend (Chrome, TypeScript breakpoints) and .NET backend (netcoredbg) from Claude Code. Typical flow: dotnet_breakpoint + dotnet_launch for the API; web_open the Angular dev server; web_snapshot then web_click/web_type to drive it; when something pauses, read dotnet_state / js_state, inspect, then *_step continue. web_show visible=true hands the same browser window to the user in Chrome.' } });
+      return send({ jsonrpc: '2.0', id, result: { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'stackside', version: '0.2.1' }, instructions: 'Debug the user\'s web frontend (Chrome, TypeScript breakpoints) and .NET backend (netcoredbg) from Claude Code. Typical flow: dotnet_breakpoint + dotnet_launch for the API; web_open the Angular dev server; web_snapshot then web_click/web_type to drive it; when something pauses, read dotnet_state / js_state, inspect, then *_step continue. web_show visible=true hands the same browser window to the user in Chrome. When done, debug_stop ends debugging on both sides and web_close closes the debug browser.' } });
     }
     if (method === 'notifications/initialized' || method?.startsWith('notifications/')) return;
     if (method === 'ping') return send({ jsonrpc: '2.0', id, result: {} });

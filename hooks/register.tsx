@@ -257,7 +257,7 @@ export const register: Register = on => {
     await $.command.register({ name: 'stackside', description: 'Open the Stackside pane (browser view + .NET / TypeScript debugger)' })
     await $.command.register({ name: 'debug-web', description: 'Open a URL in the debug browser, e.g. /debug-web localhost:4200' })
     await $.command.register({ name: 'debug-api', description: 'Build and launch a .NET project under the debugger, e.g. /debug-api C:\\src\\MyApp' })
-    await $.command.register({ name: 'debug-stop', description: 'Stop the .NET debug session' })
+    await $.command.register({ name: 'debug-stop', description: 'Stop debugging the API and the page; /debug-stop close also closes the debug browser' })
     return started
   })
 
@@ -283,9 +283,11 @@ export const register: Register = on => {
     return { text: lastError ? 'Launch failed: ' + lastError : 'Launched ' + project + ' under the debugger.' }
   })
 
-  on('command.run', { command: 'debug-stop' }, async $ => {
-    await act($, 'Stopping', () => call($, 'dotnet_stop'))
-    return { text: 'Stopped the .NET debug session.' }
+  on('command.run', { command: 'debug-stop' }, async ($, e) => {
+    const closeBrowser = /\bclose\b/i.test(e.args)
+    await act($, 'Stopping', () => call($, 'debug_stop', { closeBrowser }))
+    if (lastError) return { text: 'Stop failed: ' + lastError }
+    return { text: closeBrowser ? 'Stopped debugging and closed the debug browser.' : 'Stopped debugging (.NET session ended, browser breakpoints off). The browser is still open; /debug-stop close closes it.' }
   })
 
   // Seeing Claude's own bridge calls keeps the pane current right away.

@@ -116,6 +116,7 @@ export class Web {
       s('Debugger.enable', { maxScriptsCacheSize: 100_000_000 }),
     ]);
     await s('Debugger.setPauseOnExceptions', { state: this.pauseOnExceptions });
+    if (this.debugging === false) await s('Debugger.setBreakpointsActive', { active: false });
     await s('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
     // an older bridge's scaled screenshots could leave the page laid out for a smaller screen than its window
     await s('Emulation.clearDeviceMetricsOverride').catch(() => {});
@@ -517,6 +518,7 @@ export class Web {
   // ---------- JS debugging ----------
   async setBreakpoint({ file, line, condition }) {
     await this.ensure();
+    await this.#resumeDebugging();
     const bp = { id: 'js' + this.nextBp++, file, line: Number(line), condition, cdpIds: [], resolved: null };
     this.breakpoints.push(bp);
     await this.#mapsReady();
@@ -546,7 +548,26 @@ export class Web {
     return this.pauseState();
   }
 
+  /** Stop debugging the page but keep the browser open: resume it, switch breakpoints and exception pauses off. */
+  async stopDebugging() {
+    if (!this.running) return { stopped: false, note: 'no debug browser running' };
+    const wasPaused = !!this.paused;
+    this.debugging = false;
+    this.pauseOnExceptions = 'none';
+    await this.send('Debugger.setBreakpointsActive', { active: false }).catch(() => {});
+    await this.send('Debugger.setPauseOnExceptions', { state: 'none' }).catch(() => {});
+    if (this.paused) await this.send('Debugger.resume', {}).catch(() => {});
+    this.paused = null;
+    return { stopped: true, resumed: wasPaused, breakpointsKept: this.breakpoints.length, note: 'breakpoints are kept but inactive; setting one again turns them back on' };
+  }
+
+  async #resumeDebugging() {
+    if (this.debugging === false && this.running) await this.send('Debugger.setBreakpointsActive', { active: true }).catch(() => {});
+    this.debugging = true;
+  }
+
   async setPauseOnExceptions(state) {
+    if (state !== 'none') await this.#resumeDebugging();
     this.pauseOnExceptions = state;
     if (this.running) await this.send('Debugger.setPauseOnExceptions', { state });
     return { pauseOnExceptions: state };
@@ -568,13 +589,30 @@ export class Web {
       running: this.running, visible: this.visible, url: this.url, title: this.title,
       paused: this.paused ? { reason: this.paused.reason, at: this.paused.frames[0] } : null,
       breakpoints: this.breakpoints.length,
+      breakpointsActive: this.debugging !== false,
       errors: this.console.filter((c) => c.level === 'error' || c.level === 'exception').length,
     };
   }
 
+  /** Close the debug Chrome (every window of its own profile; the user's own Chrome is a separate process). */
   async close() {
-    try { if (this.cdp) await this.cdp.send('Browser.close'); } catch { /* */ }
-    this.cdp?.close(); this.cdp = null; this.session = null;
+    const version = await this.#version();
+    if (!version) { this.#forget(); return { closed: false, note: 'no debug browser running' }; }
+    try {
+      if (!this.cdp || this.cdp.closed) this.cdp = await Cdp.connect(version.webSocketDebuggerUrl);
+      await this.cdp.send('Browser.close', {}, undefined, 5000);
+    } catch { /* the connection drops as Chrome exits */ }
+    this.#forget();
+    for (let i = 0; i < 25 && await this.#version(); i++) await sleep(200);
+    if (await this.#version()) return { closed: false, note: `Chrome on port ${this.port} is still running` };
+    return { closed: true, breakpointsKept: this.breakpoints.length, note: 'web_open starts it again with the same profile and sign-ins' };
+  }
+
+  #forget() {
+    this.cdp?.close(); this.cdp = null; this.session = null; this.targetId = null; this.windowId = null;
+    this.visible = false; this.url = ''; this.title = ''; this.paused = null; this.lastFrame = null;
+    this.scripts.clear();
+    for (const bp of this.breakpoints) { bp.cdpIds = []; bp.resolved = null; }
   }
 }
 
