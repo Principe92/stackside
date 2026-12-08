@@ -3,6 +3,19 @@ import { spawn, execFile } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve, basename, isAbsolute } from 'node:path';
 import { snippet } from './sourcemap.mjs';
+import { connect } from 'node:net';
+
+const portsOf = (urls) => String(urls || '').split(';').map((u) => /:(\d+)\/?$/.exec(u.trim())).filter(Boolean).map((m) => Number(m[1]));
+
+/** Whether something already listens on this local port (IPv4 or IPv6 loopback). */
+function portBusy(port) {
+  const probe = (host) => new Promise((res) => {
+    const s = connect({ host, port });
+    const done = (v) => { s.destroy(); res(v); };
+    s.once('connect', () => done(true)); s.once('error', () => done(false)); s.setTimeout(400, () => done(false));
+  });
+  return Promise.all([probe('127.0.0.1'), probe('::1')]).then((r) => r.some(Boolean));
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const run = (cmd, args, opts = {}) => new Promise((res) => execFile(cmd, args, { maxBuffer: 20 * 1024 * 1024, windowsHide: true, ...opts }, (err, stdout, stderr) => res({ code: err ? (err.code ?? 1) : 0, stdout: String(stdout), stderr: String(stderr) })));
@@ -96,8 +109,12 @@ class Dap {
 }
 
 export class DotNet {
-  constructor({ findExe, log }) {
+  constructor({ findExe, log, dataDir }) {
     this.findExe = findExe; this.log = log || (() => {});
+    // each bridge records the ports its launched API uses, so a second session can tell before the first API has bound them
+    this.claims = dataDir ? join(dataDir, 'slots') : null;
+    this.claimFile = this.claims ? join(this.claims, `api-${process.pid}.json`) : null;
+    process.on('exit', () => this.#unclaim());
     this.dap = null; this.state = 'idle'; // idle | building | starting | running | paused | exited
     this.project = null; this.root = null; this.program = null; this.pid = null;
     this.output = []; this.breakpoints = []; this.nextBp = 1; this.exceptions = 'user-unhandled';
@@ -105,7 +122,7 @@ export class DotNet {
   }
 
   // ---------- session ----------
-  async launch({ project, profile, args = [], env = {}, stopAtEntry = false, build = true }) {
+  async launch({ project, profile, args = [], env = {}, urls, stopAtEntry = false, build = true }) {
     await this.stop();
     this.#exe();
     const csproj = findCsproj(project);
@@ -122,7 +139,25 @@ export class DotNet {
     this.program = dll;
     const ls = launchProfile(dirname(csproj), profile);
     const fullEnv = { ...ls.env, ...env };
+    if (urls) fullEnv.ASPNETCORE_URLS = urls;
     if (ls.urls && !fullEnv.ASPNETCORE_URLS) fullEnv.ASPNETCORE_URLS = ls.urls;
+    // another session (say, another branch of this API) may already hold these ports
+    const busy = [];
+    for (const u of String(fullEnv.ASPNETCORE_URLS || '').split(';').filter(Boolean)) {
+      const m = /:(\d+)\/?$/.exec(u.trim());
+      if (m && await portBusy(Number(m[1]))) busy.push(u.trim());
+    }
+    const ours = portsOf(fullEnv.ASPNETCORE_URLS);
+    for (const other of this.#otherClaims()) {
+      const clash = other.ports.filter((p) => ours.includes(p));
+      if (clash.length) busy.push(`${clash.join(', ')} (claimed by another Claude Code session debugging ${other.project})`);
+    }
+    if (busy.length) {
+      this.program = null;
+      throw new Error(`port already in use: ${busy.join(', ')}. Another process (perhaps another Claude Code session running this API) is listening there. ` +
+        'Stop it, or launch on other ports with urls, e.g. "http://localhost:5105;https://localhost:5104".');
+    }
+    this.#claim(ours);
     await this.#start('launch', {
       program: process.platform === 'win32' ? 'dotnet.exe' : 'dotnet', args: [dll, ...args], cwd: dirname(csproj),
       env: fullEnv, stopAtEntry, justMyCode: true, enableStepFiltering: true,
@@ -172,7 +207,28 @@ export class DotNet {
     try { await dap.request('disconnect', { terminateDebuggee: !this.pid || this.program != null }, 5000); } catch { /* */ }
     await sleep(200); dap.kill();
     this.dap = null; this.state = 'idle'; this.paused = null; this.pid = null; this.program = null;
+    this.#unclaim();
     return { stopped: true };
+  }
+
+  #claim(ports) {
+    if (!this.claimFile || !ports.length) return;
+    try { mkdirSync(this.claims, { recursive: true }); writeFileSync(this.claimFile, JSON.stringify({ pid: process.pid, project: this.project, ports })); } catch { /* */ }
+  }
+
+  #unclaim() { try { if (this.claimFile) rmSync(this.claimFile, { force: true }); } catch { /* */ } }
+
+  #otherClaims() {
+    if (!this.claims || !existsSync(this.claims)) return [];
+    const out = [];
+    for (const f of readdirSync(this.claims)) {
+      if (!/^api-\d+\.json$/.test(f) || f === basename(this.claimFile)) continue;
+      try {
+        const c = JSON.parse(readFileSync(join(this.claims, f), 'utf8'));
+        try { process.kill(c.pid, 0); out.push(c); } catch (e) { if (e.code === 'EPERM') out.push(c); else rmSync(join(this.claims, f), { force: true }); }
+      } catch { /* unreadable: ignore */ }
+    }
+    return out;
   }
 
   #out(category, text) {

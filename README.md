@@ -105,6 +105,21 @@ The browser side needs no setup.
 Sign in to your app once in the debug browser (for example with **Open in Chrome**). Its profile is kept, so the
 sign-in survives restarts.
 
+### Several sessions at once
+
+Each Claude Code session gets its own debug browser, so two sessions (say, on two branches of the same repo) don't
+fight over one Chrome. The first session uses port 9333 and the original profile; the next free session gets 9334 and
+a second profile, and so on, up to 10. Sign in to your app once in each extra profile.
+
+- **Tell them apart:** ask Claude to name the browser, for example *"open localhost:4200 and name the browser
+  feature-login"*. `web_open` takes a `name`; it shows in the Chrome window title ("Stackside: feature-login") and as
+  the profile's name.
+- **The API:** two copies of one API can't share ports. When another session's API already holds the ports from
+  `launchSettings.json`, `dotnet_launch` says so; launch the second copy elsewhere with `urls`, for example
+  *"launch the API on http://localhost:5105"*. Run the second frontend on another port too (`ng serve --port 4201`)
+  with its proxy pointed at that API.
+- **When you're done:** `/debug-stop` ends debugging in this session only; `/debug-stop close` also closes its browser.
+
 ## Tools Claude gets
 
 | Area | Tools |
@@ -139,7 +154,7 @@ hooks/register.tsx
 | Environment variable | Default | Purpose |
 |---|---|---|
 | `STACKSIDE_CHROME` | Chrome / Edge in their usual locations | Browser executable to use |
-| `STACKSIDE_CHROME_PORT` | `9333` | Remote-debugging port of the debug Chrome |
+| `STACKSIDE_CHROME_PORT` | the first free of 9333-9342 | Pin the debug Chrome to one port (and give up a browser per session) |
 | `STACKSIDE_NETCOREDBG` | the copy `dotnet_setup` installed, else `PATH` | netcoredbg executable |
 
 ## Troubleshooting
@@ -156,7 +171,7 @@ hooks/register.tsx
 - **The pane flickers now and then.** The desktop app redraws the pane after each call it makes to the bridge, so
   the pane only checks for changes (every 3 seconds) while a debug session could pause on its own: a running .NET
   app, a browser breakpoint, or the page open in Chrome.
-- **Port 9333 is in use.** Set `STACKSIDE_CHROME_PORT` to a free port.
+- **"All 10 debug browsers are in use".** Close debug browsers you no longer need (`/debug-stop close` in their sessions). A slot frees itself when its session ends.
 
 ## Develop
 

@@ -1,7 +1,7 @@
 // Chrome side of the bridge: launches a dedicated Chrome, drives it over the
 // DevTools protocol, and debugs the page's TypeScript through source maps.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, writeSync, closeSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { SourceMap, normPath, snippet } from './sourcemap.mjs';
 
@@ -18,6 +18,37 @@ const CHROME_CANDIDATES = [
 const OFFSCREEN = { left: -32000, top: -32000 };
 const VIEW = { width: 1280, height: 860 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// One debug Chrome per bridge, so several Claude Code sessions can debug at once. Slot 0 is port 9333 with the
+// original profile; slot n is port 9333+n with its own profile (sign in once per slot). A lock file holding the
+// bridge's pid claims a slot; a lock whose process is gone is free again.
+const BASE_PORT = 9333, SLOTS = 10;
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+/** Show `name` as the Chrome profile's name (the avatar button, the profile menu); best effort. */
+function nameProfile(profile, name) {
+  const edit = (file, fn) => {
+    let j = {}; try { j = JSON.parse(readFileSync(file, 'utf8')); } catch { /* new profile */ }
+    fn(j); mkdirSync(join(file, '..'), { recursive: true }); writeFileSync(file, JSON.stringify(j));
+  };
+  try {
+    edit(join(profile, 'Default', 'Preferences'), (j) => { j.profile = { ...(j.profile || {}), name, using_default_name: false }; });
+    edit(join(profile, 'Local State'), (j) => {
+      j.profile = j.profile || {}; j.profile.info_cache = j.profile.info_cache || {};
+      j.profile.info_cache.Default = { ...(j.profile.info_cache.Default || {}), name, is_using_default_name: false };
+    });
+  } catch { /* the window name still shows it */ }
+}
+
+function tryLock(file) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try { const fd = openSync(file, 'wx'); writeSync(fd, String(process.pid)); closeSync(fd); return true; } catch (e) { if (e.code !== 'EEXIST') throw e; }
+    const pid = Number(readFileSync(file, 'utf8').trim());
+    if (pid === process.pid) return true;
+    if (pid && alive(pid)) return false;
+    try { unlinkSync(file); } catch { /* another bridge took it first */ }
+  }
+  return false;
+}
 
 class Cdp {
   constructor(ws) {
@@ -56,7 +87,8 @@ class Cdp {
 export class Web {
   constructor({ dataDir, log }) {
     this.dataDir = dataDir; this.log = log || (() => {});
-    this.port = Number(process.env.STACKSIDE_CHROME_PORT || 9333);
+    this.port = null; this.profile = null; this.lock = null; // set by #claimSlot on first use
+    this.name = null; // the label web_open was given, shown in the Chrome window title and profile name
     this.cdp = null; this.session = null; this.targetId = null; this.windowId = null;
     this.visible = false; this.url = ''; this.title = '';
     this.console = []; this.network = new Map(); this.netOrder = [];
@@ -70,19 +102,41 @@ export class Web {
 
   get running() { return !!(this.cdp && !this.cdp.closed && this.session); }
 
+  #claimSlot() {
+    if (this.port) return;
+    const dir = join(this.dataDir, 'slots');
+    mkdirSync(dir, { recursive: true });
+    const fixed = Number(process.env.STACKSIDE_CHROME_PORT) || 0;
+    const ports = fixed ? [fixed] : Array.from({ length: SLOTS }, (_, i) => BASE_PORT + i);
+    for (const port of ports) {
+      const lock = join(dir, port + '.lock');
+      if (!tryLock(lock)) continue;
+      this.port = port; this.lock = lock;
+      this.profile = join(this.dataDir, port === BASE_PORT ? 'chrome-profile' : 'chrome-profile-' + (port - BASE_PORT + 1));
+      process.on('exit', () => { try { if (readFileSync(lock, 'utf8').trim() === String(process.pid)) unlinkSync(lock); } catch { /* */ } });
+      return;
+    }
+    throw new Error(fixed
+      ? `Another Claude Code session is using the debug browser on port ${fixed} (STACKSIDE_CHROME_PORT). Unset it to get a browser of your own.`
+      : `All ${SLOTS} debug browsers (ports ${BASE_PORT}-${BASE_PORT + SLOTS - 1}) are in use by other Claude Code sessions.`);
+  }
+
   async ensure() {
     if (this.running) return;
+    this.#claimSlot();
     let version = await this.#version();
     if (!version) {
       const exe = CHROME_CANDIDATES.find((p) => existsSync(p));
       if (!exe) throw new Error('Chrome not found. Set STACKSIDE_CHROME to the browser executable.');
-      const profile = join(this.dataDir, 'chrome-profile');
+      const profile = this.profile;
       mkdirSync(profile, { recursive: true });
+      if (this.name) nameProfile(profile, this.name);
       const args = [
         `--remote-debugging-port=${this.port}`, `--user-data-dir=${profile}`,
         '--no-first-run', '--no-default-browser-check', '--disable-features=CalculateNativeWinOcclusion',
         '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
         `--window-position=${OFFSCREEN.left},${OFFSCREEN.top}`, `--window-size=${VIEW.width},${VIEW.height}`,
+        ...(this.name ? [`--window-name=Stackside: ${this.name}`] : []),
         'about:blank',
       ];
       this.chrome = spawn(exe, args, { detached: true, stdio: 'ignore' });
@@ -295,7 +349,12 @@ export class Web {
   }
 
   // ---------- page control ----------
-  async open(url) {
+  async open(url, name) {
+    if (name != null && String(name).trim() && String(name).trim() !== this.name) {
+      this.name = String(name).trim().slice(0, 60);
+      // Chrome reads the window name and profile name only at startup: restart this session's browser to apply it
+      if (this.port && await this.#version()) await this.close();
+    }
     await this.ensure();
     if (!/^[a-z]+:/i.test(url)) url = 'http://' + url;
     this.netOrder = []; this.network.clear();
@@ -586,7 +645,7 @@ export class Web {
 
   status() {
     return {
-      running: this.running, visible: this.visible, url: this.url, title: this.title,
+      running: this.running, visible: this.visible, url: this.url, title: this.title, port: this.port, name: this.name,
       paused: this.paused ? { reason: this.paused.reason, at: this.paused.frames[0] } : null,
       breakpoints: this.breakpoints.length,
       breakpointsActive: this.debugging !== false,
@@ -596,7 +655,8 @@ export class Web {
 
   /** Close the debug Chrome (every window of its own profile; the user's own Chrome is a separate process). */
   async close() {
-    const version = await this.#version();
+    // never a browser another session claimed: only this bridge's own slot
+    const version = this.port ? await this.#version() : null;
     if (!version) { this.#forget(); return { closed: false, note: 'no debug browser running' }; }
     try {
       if (!this.cdp || this.cdp.closed) this.cdp = await Cdp.connect(version.webSocketDebuggerUrl);

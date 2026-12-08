@@ -15,7 +15,7 @@ const log = (m) => process.stderr.write('[stackside] ' + m + '\n');
 
 const web = new Web({ dataDir, log });
 const pluginRoot = join(here, '..');
-const net = new DotNet({ findExe: () => findNetcoredbg({ pluginRoot, dataDir }), log });
+const net = new DotNet({ findExe: () => findNetcoredbg({ pluginRoot, dataDir }), log, dataDir });
 const events = []; let eventSeq = 0;
 const pushEvent = (e) => { events.push({ seq: ++eventSeq, t: Date.now(), ...e }); if (events.length > 100) events.shift(); };
 web.onPause = (p) => pushEvent({ kind: 'web.paused', reason: p.reason, at: p.frames[0] });
@@ -28,7 +28,7 @@ const bool = (d) => ({ type: 'boolean', description: d });
 
 const tools = {
   // ----- browser -----
-  web_open: { d: 'Open a URL in the debug browser (a dedicated Chrome the bridge controls; hidden off-screen unless shown). Starts Chrome if needed. Use for the Angular app, e.g. http://localhost:4200.', s: S({ url: str('URL to open') }, ['url']), f: (a) => web.open(a.url) },
+  web_open: { d: 'Open a URL in this session\'s debug browser (a dedicated Chrome the bridge controls, one per Claude Code session; hidden off-screen unless shown). Starts Chrome if needed. Use for the Angular app, e.g. http://localhost:4200. Pass `name` (e.g. the branch, "feature-login") to label this browser: it shows in the Chrome window title and profile name, so the user can tell sessions apart; setting a new name restarts the browser.', s: S({ url: str('URL to open'), name: str('label for this session\'s browser, e.g. the branch name') }, ['url']), f: (a) => web.open(a.url, a.name) },
   web_nav: { d: 'Go back, forward, or reload the debug browser.', s: S({ action: { type: 'string', enum: ['back', 'forward', 'reload'] } }, ['action']), f: (a) => web.nav(a.action) },
   web_snapshot: { d: 'Read the current page: URL, title, visible text, and a numbered list of clickable/typeable elements. Use the numbers as `ref` in web_click / web_type. Re-run after the page changes.', s: S({}), f: () => web.snapshot() },
   web_screenshot: { d: 'Take a PNG screenshot of the debug browser page to look at.', s: S({}), f: async () => ({ __image: await web.screenshot() }) },
@@ -52,7 +52,7 @@ const tools = {
   js_variables: { d: 'Expand an object local (its `ref` from js_state or js_variables).', s: S({ ref: num('object ref') }, ['ref']), f: (a) => web.variables(a.ref) },
   // ----- .NET -----
   dotnet_setup: { d: 'One-time setup: download the .NET debugger, Samsung netcoredbg (MIT, about 3.5 MB, from github.com/Samsung/netcoredbg releases), into this plugin\'s data folder. Ask the user before running it. Not needed when netcoredbg is already on PATH or STACKSIDE_NETCOREDBG points at one.', s: S({ version: str('release tag, default the latest'), force: bool('download again even if one is found') }), f: async (a) => { const have = findNetcoredbg({ pluginRoot, dataDir }); if (have && !a.force) return { alreadyInstalled: have }; return installNetcoredbg({ dataDir, version: a.version }); } },
-  dotnet_launch: { d: 'Build and start an ASP.NET Core / .NET project under the debugger (netcoredbg). `project` is a .csproj or its folder (a solution folder picks its single web project). Uses the launchSettings.json profile (env vars + applicationUrl).', s: S({ project: str('path to .csproj or folder'), profile: str('launchSettings profile name'), args: { type: 'array', items: { type: 'string' } }, env: { type: 'object', additionalProperties: { type: 'string' } }, stopAtEntry: bool('pause at Main'), build: bool('build first (default true)') }, ['project']), f: (a) => net.launch(a) },
+  dotnet_launch: { d: 'Build and start an ASP.NET Core / .NET project under the debugger (netcoredbg). `project` is a .csproj or its folder (a solution folder picks its single web project). Uses the launchSettings.json profile (env vars + applicationUrl).', s: S({ project: str('path to .csproj or folder'), profile: str('launchSettings profile name'), args: { type: 'array', items: { type: 'string' } }, env: { type: 'object', additionalProperties: { type: 'string' } }, urls: str('ports to listen on instead of the launchSettings ones, e.g. "http://localhost:5105;https://localhost:5104" (for a second copy of the API)'), stopAtEntry: bool('pause at Main'), build: bool('build first (default true)') }, ['project']), f: (a) => net.launch(a) },
   dotnet_attach: { d: 'Attach the .NET debugger to a running process by id or by name/command-line substring (e.g. "MyApp.Api"). Pass `project` so relative breakpoint paths resolve.', s: S({ processId: num('process id'), processName: str('name or command-line substring'), project: str('project folder for path resolution') }), f: (a) => net.attach(a) },
   dotnet_stop: { d: 'End the .NET debug session (stops a launched process; detaches from an attached one).', s: S({}), f: () => net.stop() },
   dotnet_breakpoint: { d: 'Set a C# breakpoint: `file` absolute, relative to the solution, or a unique file name (e.g. "OrderService.cs"); `line` 1-based. Works before launch too.', s: S({ file: str('C# file'), line: num('1-based line'), condition: str('optional C# condition, e.g. order.Id == 5'), project: str('project folder, if no session yet') }, ['file', 'line']), f: (a) => net.setBreakpoint(a) },
@@ -84,7 +84,7 @@ rl.on('line', async (line) => {
   const { id, method, params } = msg;
   try {
     if (method === 'initialize') {
-      return send({ jsonrpc: '2.0', id, result: { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'stackside', version: '0.2.1' }, instructions: 'Debug the user\'s web frontend (Chrome, TypeScript breakpoints) and .NET backend (netcoredbg) from Claude Code. Typical flow: dotnet_breakpoint + dotnet_launch for the API; web_open the Angular dev server; web_snapshot then web_click/web_type to drive it; when something pauses, read dotnet_state / js_state, inspect, then *_step continue. web_show visible=true hands the same browser window to the user in Chrome. When done, debug_stop ends debugging on both sides and web_close closes the debug browser.' } });
+      return send({ jsonrpc: '2.0', id, result: { protocolVersion: params?.protocolVersion || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'stackside', version: '0.3.0' }, instructions: 'Debug the user\'s web frontend (Chrome, TypeScript breakpoints) and .NET backend (netcoredbg) from Claude Code. Typical flow: dotnet_breakpoint + dotnet_launch for the API; web_open the Angular dev server; web_snapshot then web_click/web_type to drive it; when something pauses, read dotnet_state / js_state, inspect, then *_step continue. web_show visible=true hands the same browser window to the user in Chrome. When done, debug_stop ends debugging on both sides and web_close closes the debug browser.' } });
     }
     if (method === 'notifications/initialized' || method?.startsWith('notifications/')) return;
     if (method === 'ping') return send({ jsonrpc: '2.0', id, result: {} });
