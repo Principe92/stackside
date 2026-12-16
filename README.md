@@ -126,7 +126,7 @@ a second profile, and so on, up to 10. Sign in to your app once in each extra pr
 |---|---|
 | Browser | `web_open`, `web_nav`, `web_snapshot`, `web_screenshot`, `web_click`, `web_type`, `web_key`, `web_scroll`, `web_eval`, `web_console`, `web_network`, `web_response`, `web_show`, `web_close` |
 | TypeScript | `js_breakpoint`, `js_breakpoints`, `js_remove_breakpoint`, `js_exceptions`, `js_step`, `js_state` |
-| .NET | `dotnet_setup`, `dotnet_launch`, `dotnet_attach`, `dotnet_stop`, `dotnet_breakpoint`, `dotnet_breakpoints`, `dotnet_remove_breakpoint`, `dotnet_exceptions`, `dotnet_step`, `dotnet_state`, `dotnet_variables`, `dotnet_eval`, `dotnet_output` |
+| .NET | `dotnet_setup`, `dotnet_launch`, `dotnet_restart`, `dotnet_attach`, `dotnet_stop`, `dotnet_breakpoint`, `dotnet_breakpoints`, `dotnet_remove_breakpoint`, `dotnet_exceptions`, `dotnet_step`, `dotnet_state`, `dotnet_variables`, `dotnet_eval`, `dotnet_output` |
 | Both | `status`, `debug_stop` |
 
 They also work without the pane, for example in a terminal session.
@@ -166,6 +166,11 @@ hooks/register.tsx
   you navigate to a lazy-loaded route.
 - **A C# breakpoint isn't verified.** It binds once the assembly with that file loads; check that the line has code
   on it and that you launched a Debug build.
+- **Building or testing while the API runs.** That works: `dotnet_launch` runs the app from a copy of its build
+  output, so `bin/` stays free. The running app keeps the old code until you ask Claude to restart it
+  (`dotnet_restart` rebuilds and relaunches with the same settings and breakpoints).
+- **A `web_eval` times out.** Awaited promises get 15 seconds by default; Claude can pass `timeoutMs` (up to 120000)
+  for longer waits.
 - **Clicking the page picture does nothing.** It is a picture: use **Elements**, the **Click** field, or
   **Open in Chrome**.
 - **The pane flickers now and then.** The desktop app redraws the pane after each call it makes to the bridge, so

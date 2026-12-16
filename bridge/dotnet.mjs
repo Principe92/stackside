@@ -1,6 +1,6 @@
 // .NET side of the bridge: speaks the Debug Adapter Protocol to netcoredbg.
 import { spawn, execFile } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, statSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync, mkdirSync, writeFileSync, rmSync, cpSync } from 'node:fs';
 import { dirname, join, resolve, basename, isAbsolute } from 'node:path';
 import { snippet } from './sourcemap.mjs';
 import { connect } from 'node:net';
@@ -114,7 +114,10 @@ export class DotNet {
     // each bridge records the ports its launched API uses, so a second session can tell before the first API has bound them
     this.claims = dataDir ? join(dataDir, 'slots') : null;
     this.claimFile = this.claims ? join(this.claims, `api-${process.pid}.json`) : null;
-    process.on('exit', () => this.#unclaim());
+    // the app runs from a copy of its build output, so building or testing the solution meanwhile can write bin/
+    this.runRoot = dataDir ? join(dataDir, 'run') : null;
+    this.shadowDir = null; this.lastLaunch = null;
+    process.on('exit', () => { this.#unclaim(); this.#dropShadow(); });
     this.dap = null; this.state = 'idle'; // idle | building | starting | running | paused | exited
     this.project = null; this.root = null; this.program = null; this.pid = null;
     this.output = []; this.breakpoints = []; this.nextBp = 1; this.exceptions = 'user-unhandled';
@@ -122,8 +125,10 @@ export class DotNet {
   }
 
   // ---------- session ----------
-  async launch({ project, profile, args = [], env = {}, urls, stopAtEntry = false, build = true }) {
+  async launch(opts) {
+    const { project, profile, args = [], env = {}, urls, stopAtEntry = false, build = true, shadow = true } = opts;
     await this.stop();
+    this.lastLaunch = { ...opts };
     this.#exe();
     const csproj = findCsproj(project);
     this.project = csproj; this.root = findRoot(dirname(csproj));
@@ -131,7 +136,13 @@ export class DotNet {
     if (build) {
       this.state = 'building';
       const b = await run('dotnet', ['build', csproj, '-c', 'Debug', '-nologo', '-v', 'q', '-clp:NoSummary;ErrorsOnly']);
-      if (b.code !== 0) { this.state = 'idle'; throw new Error('build failed:\n' + (b.stdout + b.stderr).trim().split('\n').slice(-25).join('\n')); }
+      if (b.code !== 0) {
+        this.state = 'idle';
+        const text = (b.stdout + b.stderr).trim();
+        const locked = /MSB3027|MSB3021|being used by another process|locked by/i.test(text)
+          ? '\nThe output files are locked by another process (an older run of this app, or another session debugging it): stop that, then retry.' : '';
+        throw new Error('build failed:\n' + text.split('\n').slice(-25).join('\n') + locked);
+      }
     }
     const tp = await run('dotnet', ['msbuild', csproj, '-nologo', '-getProperty:TargetPath', '-p:Configuration=Debug']);
     const dll = tp.stdout.trim().split(/\r?\n/).pop();
@@ -158,11 +169,46 @@ export class DotNet {
         'Stop it, or launch on other ports with urls, e.g. "http://localhost:5105;https://localhost:5104".');
     }
     this.#claim(ours);
+    const runDll = shadow ? this.#shadowCopy(dll) : dll;
     await this.#start('launch', {
-      program: process.platform === 'win32' ? 'dotnet.exe' : 'dotnet', args: [dll, ...args], cwd: dirname(csproj),
+      program: process.platform === 'win32' ? 'dotnet.exe' : 'dotnet', args: [runDll, ...args], cwd: dirname(csproj),
       env: fullEnv, stopAtEntry, justMyCode: true, enableStepFiltering: true,
     });
-    return { ...this.status(), launched: basename(dll), profile: ls.name, urls: fullEnv.ASPNETCORE_URLS, env: Object.keys(fullEnv) };
+    return { ...this.status(), launched: basename(dll), runsFrom: this.shadowDir ? 'a copy of the build output (bin/ stays free for builds and tests)' : dirname(dll), profile: ls.name, urls: fullEnv.ASPNETCORE_URLS, env: Object.keys(fullEnv) };
+  }
+
+  /** Stop, rebuild and relaunch the last dotnet_launch with the same options and breakpoints. */
+  async restart() {
+    if (!this.lastLaunch) throw new Error('nothing to restart: use dotnet_launch first (an attached process cannot be restarted)');
+    return this.launch({ ...this.lastLaunch, build: true });
+  }
+
+  /** Copy the build output to a run folder of this bridge's and return the copied assembly. */
+  #shadowCopy(dll) {
+    if (!this.runRoot) return dll;
+    this.#sweepRuns();
+    const dir = join(this.runRoot, `${process.pid}-${Date.now()}`);
+    try { cpSync(dirname(dll), dir, { recursive: true }); } catch (e) { this.log('shadow copy failed, running from bin/: ' + e.message); return dll; }
+    this.shadowDir = dir;
+    return join(dir, basename(dll));
+  }
+
+  #dropShadow() {
+    if (!this.shadowDir) return;
+    try { rmSync(this.shadowDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* swept on a later launch */ }
+    this.shadowDir = null;
+  }
+
+  /** Delete run folders whose bridge is gone (left by a crash). */
+  #sweepRuns() {
+    if (!this.runRoot || !existsSync(this.runRoot)) return;
+    for (const f of readdirSync(this.runRoot)) {
+      const pid = Number(f.split('-')[0]);
+      // ours are all stale here (launch stops the last run first); another bridge's only once its process is gone
+      let gone = true;
+      if (pid !== process.pid) { try { process.kill(pid, 0); gone = false; } catch (e) { gone = e.code !== 'EPERM'; } }
+      if (gone) try { rmSync(join(this.runRoot, f), { recursive: true, force: true }); } catch { /* still in use */ }
+    }
   }
 
   async attach({ processId, processName, project }) {
@@ -208,6 +254,7 @@ export class DotNet {
     await sleep(200); dap.kill();
     this.dap = null; this.state = 'idle'; this.paused = null; this.pid = null; this.program = null;
     this.#unclaim();
+    this.#dropShadow();
     return { stopped: true };
   }
 

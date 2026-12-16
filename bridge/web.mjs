@@ -356,13 +356,61 @@ export class Web {
       if (this.port && await this.#version()) await this.close();
     }
     await this.ensure();
-    if (!/^[a-z]+:/i.test(url)) url = 'http://' + url;
     this.netOrder = []; this.network.clear();
-    await this.send('Page.navigate', { url });
-    await this.#waitLoad();
-    await this.#readUrl();
+    return this.#go(() => this.#navigateTo(url));
+  }
+
+  async #navigateTo(url) {
+    if (!/^[a-z]+:/i.test(url)) url = 'http://' + url;
+    const r = await this.send('Page.navigate', { url });
+    if (r.errorText) throw new Error(`could not open ${url}: ${r.errorText}`);
+    return { loaderId: r.loaderId, what: url }; // no loaderId: a same-document navigation (only the #hash changed)
+  }
+
+  /**
+   * Start a navigation and return only once it really happened: the main frame committed a new document (a
+   * Page.frameNavigated with a new loaderId) or, for an SPA route or #hash change, Page.navigatedWithinDocument.
+   * Then wait for the load and for the URL to settle (client-side redirects). Reading the URL any sooner returns
+   * the page being left, and a navigation that never starts would otherwise report success.
+   */
+  async #go(start, ms = 20000) {
+    const before = await this.send('Page.getFrameTree').then((t) => t.frameTree.frame.loaderId).catch(() => null);
+    const session = this.session;
+    let expected = null, committed = false, off = () => {};
+    const done = new Promise((resolve) => {
+      off = this.cdp.on((m) => {
+        if (m.sessionId !== session) return;
+        const p = m.params || {};
+        if (m.method === 'Page.frameNavigated' && !p.frame.parentId && p.frame.loaderId !== before && (!expected || p.frame.loaderId === expected)) resolve(true);
+        else if (m.method === 'Page.navigatedWithinDocument' && p.frameId === this.targetId) resolve(true);
+      });
+    });
+    try {
+      const started = await start();
+      expected = started?.loaderId || null;
+      const t0 = Date.now();
+      while (!committed && Date.now() - t0 < ms) {
+        committed = await Promise.race([done, sleep(250).then(() => false)]);
+        if (this.paused) break; // paused at a breakpoint while the new page loads: report that instead
+      }
+      if (!committed && !this.paused) {
+        throw new Error(`${started?.what || 'navigation'} did not happen within ${Math.round(ms / 1000)} s: the page is still ${await this.#readUrl()}`);
+      }
+    } finally { off(); }
+    if (!this.paused) { await this.#waitLoad(); await this.#settleUrl(); }
     await this.#refreshTitle();
     return this.status();
+  }
+
+  /** Wait until location.href has stayed the same for 500 ms (an SPA may still redirect after load), at most 4 s. */
+  async #settleUrl() {
+    const t0 = Date.now();
+    let last = await this.#readUrl(), since = Date.now();
+    while (Date.now() - t0 < 4000 && !this.paused && Date.now() - since < 500) {
+      await sleep(100);
+      const u = await this.#readUrl();
+      if (u !== last) { last = u; since = Date.now(); }
+    }
   }
 
   async #waitLoad(ms = 15000) {
@@ -377,18 +425,18 @@ export class Web {
     }
   }
 
-  async nav(action) {
+  /** back, forward, reload, or go to `url` in the same tab (unlike web_open, keeps the network log). */
+  async nav({ action, url } = {}) {
     await this.ensure();
-    if (action === 'reload') await this.send('Page.reload', {});
-    else {
+    if (url) return this.#go(() => this.#navigateTo(url));
+    if (action === 'reload') return this.#go(async () => { await this.send('Page.reload', { ignoreCache: false }); return { what: 'reload' }; });
+    if (action === 'back' || action === 'forward') {
       const { currentIndex, entries } = await this.send('Page.getNavigationHistory');
       const e = entries[currentIndex + (action === 'back' ? -1 : 1)];
-      if (e) await this.send('Page.navigateToHistoryEntry', { entryId: e.id });
+      if (!e) throw new Error(`nothing to go ${action} to: the page is still ${this.url}`);
+      return this.#go(async () => { await this.send('Page.navigateToHistoryEntry', { entryId: e.id }); return { what: `${action} to ${e.url}` }; });
     }
-    await this.#waitLoad();
-    await this.#readUrl();
-    await this.#refreshTitle();
-    return this.status();
+    throw new Error('web_nav needs action (back, forward or reload) or url');
   }
 
   /** Bring the same Chrome window onto the screen (or put it back off-screen). */
@@ -535,14 +583,26 @@ export class Web {
     return { scrolled: dy };
   }
 
-  async evaluate(expression, frameIndex) {
+  async evaluate(expression, frameIndex, timeoutMs = 15000) {
     await this.ensure();
+    const limit = Math.min(Math.max(Number(timeoutMs) || 15000, 1000), 120000);
     let r;
-    if (this.paused) {
-      const f = this.paused.frames[frameIndex ?? this.paused.frame ?? 0];
-      r = await this.send('Debugger.evaluateOnCallFrame', { callFrameId: f.callFrameId, expression, returnByValue: false, generatePreview: true });
-    } else {
-      r = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: false, generatePreview: true, userGesture: true });
+    const t0 = Date.now();
+    try {
+      if (this.paused) {
+        const f = this.paused.frames[frameIndex ?? this.paused.frame ?? 0];
+        r = await this.send('Debugger.evaluateOnCallFrame', { callFrameId: f.callFrameId, expression, returnByValue: false, generatePreview: true }, limit);
+      } else {
+        // Chrome's own timeout stops the evaluation (a sync loop) a moment before ours gives up on the reply
+        r = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: false, generatePreview: true, userGesture: true, timeout: limit }, limit + 1000);
+      }
+    } catch (e) {
+      // Chrome answers a busy expression it stopped at `timeout` with a bare "Internal error"
+      if (/timed out/.test(e.message) || (/Internal error/.test(e.message) && Date.now() - t0 >= limit * 0.9)) {
+        throw new Error(`web_eval timed out after ${limit / 1000} s ${this.paused ? 'evaluating in the paused frame' : 'waiting for the expression (it was still running, or an awaited promise had not settled)'}. ` +
+          `Pass a larger timeoutMs (up to 120000) or split the wait into shorter calls.`);
+      }
+      throw e;
     }
     if (r.exceptionDetails) return { error: r.exceptionDetails.exception?.description || r.exceptionDetails.text };
     if (r.result.objectId && r.result.type === 'object') {
